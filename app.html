@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSトランク</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, sans-serif; margin: 0 auto; max-width: 1000px; padding: 12px; background: #fff; color: #111; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 17px; margin: 0 0 8px; }
+  button, select, input { font-size: 17px; padding: 10px 14px; border-radius: 10px; border: 1px solid #888; background: #f2f2f2; color: #111; }
+  input { background: #fff; }
+  button:disabled, select:disabled, input:disabled { opacity: .4; }
+  .box { border: 1px solid #ccc; border-radius: 12px; padding: 12px; margin: 12px 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  .card { border: 1px solid #ddd; border-radius: 10px; padding: 10px; }
+  .card span { font-size: 14px; color: #666; }
+  .card strong { display: block; font-size: 30px; font-variant-numeric: tabular-nums; }
+  .note { font-size: 14px; color: #666; white-space: pre-line; }
+  .ng { color: #c0271a; }
+  .rec { color: #c0271a; font-weight: bold; }
+  video { width: 100%; max-height: 360px; background: #000; border-radius: 8px; margin-top: 8px; }
+  #sessions li { margin-bottom: 8px; }
+  #log { height: 160px; overflow: auto; background: #111; color: #ddd; font: 12px ui-monospace, monospace; padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
+  textarea { width: 100%; height: 160px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>DSトランク</h1>
+  <div id="clock"></div>
+</header>
+
+<div class="box">
+  <div class="row">
+    <strong id="state">M5：未接続</strong>
+    <button id="connect">接続</button>
+    <button id="disconnect" disabled>切断</button>
+    <button id="demo">デモデータ</button>
+  </div>
+  <div class="note" id="device"></div>
+</div>
+
+<div class="box">
+  <h2>現在の値</h2>
+  <div class="cards" id="cards"></div>
+  <div class="note" id="received">まだ受信していません</div>
+</div>
+
+<div class="box">
+  <h2>記録</h2>
+  <div class="row">
+    <label>間隔
+      <select id="interval">
+        <option value="10">10秒</option><option value="30">30秒</option><option value="60">1分</option>
+        <option value="300">5分</option><option value="600">10分</option><option value="1800">30分</option>
+      </select>
+    </label>
+    <label>場所 <input id="place" placeholder="例：教室" size="12"></label>
+    <button id="recStart">記録開始</button>
+    <button id="recStop" disabled>記録停止</button>
+  </div>
+  <div id="recState">停止中</div>
+  <div class="note">記録中は、この画面を開いたままにしてください。</div>
+</div>
+
+<div class="box">
+  <h2>記録したデータ</h2>
+  <ul id="sessions"></ul>
+  <textarea id="csvText" readonly hidden></textarea>
+</div>
+
+<div class="box">
+  <h2>位置（GPS）</h2>
+  <button id="gps">位置の取得を開始</button>
+  <div class="note" id="gpsInfo">未取得（取得中は記録に緯度と経度も入ります）</div>
+</div>
+
+<div class="box">
+  <h2>カメラ</h2>
+  <div class="row">
+    <button id="camBack">背面</button>
+    <button id="camFront">前面</button>
+    <button id="camStop" disabled>停止</button>
+  </div>
+  <video id="video" autoplay playsinline muted hidden></video>
+  <div class="note">映像は画面に出すだけで、保存も送信もしません。</div>
+</div>
+
+<div class="box">
+  <h2>ログ</h2>
+  <div id="log"></div>
+</div>
+
+<script>
+// ---- 共通 ----
+const $ = id => document.getElementById(id);
+const pad = n => String(n).padStart(2, '0');
+
+function log(msg) {
+  $('log').textContent += `${new Date().toLocaleTimeString('ja-JP')}  ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// 端末の時刻帯つきの ISO 8601（例 2026-12-13T19:20:05+09:00）
+function iso(date) {
+  const off = -date.getTimezoneOffset();
+  const sign = off >= 0 ? '+' : '-';
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+    `${sign}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+}
+
+function button(text, onclick) {
+  const b = document.createElement('button');
+  b.textContent = text;
+  b.onclick = onclick;
+  return b;
+}
+
+setInterval(() => { $('clock').textContent = new Date().toLocaleString('ja-JP'); }, 500);
+
+// ---- センサの項目（キーと単位は以前の CSV と同じ） ----
+const SENSORS = [
+  { key: 'env.t', label: '温度', unit: '℃', digits: 1 },
+  { key: 'env.h', label: '湿度', unit: '%RH', digits: 0 },
+  { key: 'env.p', label: '気圧', unit: 'hPa', digits: 0 },
+  { key: 'co2.ppm', label: 'CO2', unit: 'ppm', digits: 0 },
+  { key: 'lux', label: '明るさ', unit: 'lx', digits: 0 },
+  { key: 'tof.mm', label: '距離', unit: 'mm', digits: 0 },
+  { key: 'pir.motion', label: '動き', unit: '', digits: 0 },
+];
+
+function valueOf(msg, key) {
+  const v = key.split('.').reduce((o, k) => (o ? o[k] : undefined), msg);
+  return typeof v === 'number' ? v : null;
+}
+
+// 値が届いた項目だけを表示する
+function showValues(msg) {
+  $('cards').replaceChildren(...SENSORS.filter(s => valueOf(msg, s.key) !== null).map(s => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    const label = document.createElement('span');
+    label.textContent = s.label + (s.unit ? `（${s.unit}）` : '');
+    const value = document.createElement('strong');
+    const v = valueOf(msg, s.key);
+    value.textContent = s.key === 'pir.motion' ? (v ? 'あり' : 'なし') : v.toFixed(s.digits);
+    card.append(label, value);
+    return card;
+  }));
+  $('received').textContent = `最終受信 ${new Date().toLocaleTimeString('ja-JP')}`;
+}
+
+// ---- M5 との BLE 通信（Nordic UART Service） ----
+const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+let device = null, rxChar = null, buffer = '', decoder = new TextDecoder(), nodeId = '';
+
+function setConnected(on) {
+  $('state').textContent = on ? `M5：接続中（${device.name || '名前なし'}）` : 'M5：未接続';
+  $('connect').disabled = $('demo').disabled = on;
+  $('disconnect').disabled = !on;
+}
+
+async function connect() {
+  if (!navigator.bluetooth) return log('このブラウザは Bluetooth を使えません。iPad では Blufy で開いてください。');
+  stopDemo();
+  try {
+    device = await navigator.bluetooth.requestDevice(
+      { filters: [{ namePrefix: 'DSTrunk' }], optionalServices: [SERVICE] });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    rxChar = await service.getCharacteristic(RX);
+    const tx = await service.getCharacteristic(TX);
+    buffer = ''; decoder = new TextDecoder();
+    nodeId = (device.name || '').replace('DSTrunk-', '');
+    tx.addEventListener('characteristicvaluechanged', onNotify);
+    await tx.startNotifications();
+    setConnected(true);
+    log('接続しました');
+    await send(`time ${Date.now()}`);
+  } catch (e) {
+    log(`接続できません: ${e.message || e}`);
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  }
+}
+
+function onDisconnected() {
+  rxChar = null;
+  setConnected(false);
+  $('device').textContent = '';
+  log('切断されました');
+}
+
+async function send(command) {
+  if (!rxChar) return;
+  const bytes = new TextEncoder().encode(command + '\n');
+  try {
+    if (rxChar.writeValueWithResponse) await rxChar.writeValueWithResponse(bytes);
+    else await rxChar.writeValue(bytes);
+  } catch (e) {
+    log(`送信できません: ${e.message || e}`);
+  }
+}
+
+// 通知は分割して届くので、改行までためてから読む
+function onNotify(event) {
+  buffer += decoder.decode(event.target.value, { stream: true });
+  let i;
+  while ((i = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, i);
+    buffer = buffer.slice(i + 1);
+    if (!line) continue;
+    try { onMessage(JSON.parse(line)); } catch (e) { log(`読めないデータ: ${line}`); }
+  }
+}
+
+function onMessage(msg) {
+  if (msg.type === 'data') {
+    showValues(msg);
+    record(msg);
+  } else if (msg.type === 'status') {
+    if (msg.node) nodeId = msg.node;
+    $('device').textContent =
+      `ファーム ${msg.fw}　電池 ${msg.bat ?? '--'}%　microSD ${msg.sd ? 'あり' : 'なし'}\n` +
+      `センサ：${(msg.units || []).join('、') || 'なし'}` +
+      (msg.errors ? `\n通信エラー：${JSON.stringify(msg.errors)}` : '');
+  } else if (msg.type === 'ack' && msg.cmd === 'time') {
+    log(msg.ok ? 'M5 の時計を合わせました' : 'M5 の時計を合わせられません');
+  }
+}
+
+// ---- デモデータ（M5 が無いときの確認用。node_id は demo） ----
+let demoTimer = null;
+
+function stopDemo() {
+  clearInterval(demoTimer);
+  demoTimer = null;
+  $('demo').textContent = 'デモデータ';
+}
+
+function toggleDemo() {
+  if (demoTimer) { stopDemo(); $('device').textContent = ''; return; }
+  nodeId = 'demo';
+  const wave = (base, amp) => Math.round((base + amp * Math.sin(Date.now() / 8000)) * 10) / 10;
+  demoTimer = setInterval(() => onMessage({
+    type: 'data',
+    env: { t: wave(22, 2), h: wave(45, 5), p: wave(1012, 1) },
+    lux: wave(300, 80), pir: { motion: Math.random() < 0.1 ? 1 : 0 },
+  }), 1000);
+  $('demo').textContent = 'デモ停止';
+  $('device').textContent = 'デモデータを表示中（実際の測定値ではありません）';
+}
+
+// ---- 保存場所（iPad の中の IndexedDB） ----
+let db = null;
+const request = r => new Promise((ok, ng) => { r.onsuccess = () => ok(r.result); r.onerror = () => ng(r.error); });
+const store = (name, mode) => db.transaction(name, mode).objectStore(name);
+
+async function openDb() {
+  const open = indexedDB.open('dstrunk', 1);
+  open.onupgradeneeded = () => {
+    open.result.createObjectStore('sessions', { keyPath: 'id' });
+    open.result.createObjectStore('rows', { autoIncrement: true }).createIndex('session', 'session');
+  };
+  db = await request(open);
+}
+
+// ---- 記録 ----
+let current = null;          // 記録中の回
+let bucket = null, held = {}; // いまの区間と、その区間で残す値
+let position = null;
+
+async function startRecording() {
+  current = { id: Date.now(), place: $('place').value.trim(), interval: Number($('interval').value),
+    rows: 0, saved: false };
+  bucket = null; held = {};
+  await request(store('sessions', 'readwrite').put(current));
+  setRecording(true);
+  keepAwake();
+  log('記録を開始しました');
+}
+
+// 区間ごとに 1 回書く。値は区間の最初のもの、動きだけは区間内に 1 度でもあれば 1
+function record(msg) {
+  if (!current) return;
+  const now = new Date();
+  const b = Math.floor(now.getTime() / 1000 / current.interval);
+  if (b !== bucket) { flush(); bucket = b; }
+  for (const s of SENSORS) {
+    const v = valueOf(msg, s.key);
+    if (v === null) continue;
+    if (!held[s.key]) held[s.key] = { time: iso(now), node: nodeId, value: v, unit: s.unit };
+    else if (s.key === 'pir.motion') held[s.key].value = Math.max(held[s.key].value, v);
+  }
+  if (position && !held['gps.lat']) {
+    const add = (key, value, unit) => { held[key] = { time: iso(now), node: nodeId, value, unit }; };
+    add('gps.lat', position.latitude.toFixed(6), 'deg');
+    add('gps.lon', position.longitude.toFixed(6), 'deg');
+    add('gps.acc', Math.round(position.accuracy), 'm');
+  }
+}
+
+const csvCell = v => /[",\r\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+
+function flush() {
+  const session = current;
+  const entries = Object.entries(held);
+  held = {};
+  if (!session || !entries.length) return Promise.resolve();
+  const tx = db.transaction(['rows', 'sessions'], 'readwrite');
+  for (const [sensor, r] of entries) {
+    const line = [r.time, r.node, session.place, sensor, r.value, r.unit].map(csvCell).join(',');
+    tx.objectStore('rows').add({ session: session.id, line });
+  }
+  session.rows += entries.length;
+  tx.objectStore('sessions').put(session);
+  $('recState').textContent = `記録中（${session.rows} 件）`;
+  return new Promise(ok => { tx.oncomplete = ok; tx.onerror = () => { log('保存できません'); ok(); }; });
+}
+
+function setRecording(on) {
+  $('recStart').disabled = $('interval').disabled = $('place').disabled = on;
+  $('recStop').disabled = !on;
+  $('recState').textContent = on ? '記録中（0 件）' : '停止中';
+  $('recState').className = on ? 'rec' : '';
+}
+
+async function stopRecording() {
+  await flush();
+  current = null;
+  releaseAwake();
+  setRecording(false);
+  log('記録を停止しました。保存するか削除するかを選んでください。');
+  await listSessions();
+}
+
+// 画面が消えないようにする（対応していない場合は何もしない）
+let wakeLock = null;
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch (e) { wakeLock = null; }
+}
+function releaseAwake() {
+  wakeLock?.release();
+  wakeLock = null;
+}
+document.addEventListener('visibilitychange', () => {
+  if (current && document.visibilityState === 'visible') keepAwake();
+});
+
+// ---- 記録したデータ ----
+const fileName = id => `${iso(new Date(id)).slice(0, 19).replace(/[-:]/g, '').replace('T', '_')}.csv`;
+
+async function csvOf(id) {
+  const rows = await request(store('rows', 'readonly').index('session').getAll(id));
+  return '﻿timestamp,node_id,location,sensor,value,unit\n' + rows.map(r => r.line + '\n').join('');
+}
+
+// iPad は共有シート、それ以外はダウンロード
+async function exportCsv(id) {
+  const text = await csvOf(id);
+  const file = new File([text], fileName(id), { type: 'text/csv' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (e) { if (e.name === 'AbortError') return; log(`共有できません: ${e.message}`); }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// 書き出せないブラウザ向けに、内容をコピーできるようにする
+async function showCsv(id) {
+  $('csvText').value = await csvOf(id);
+  $('csvText').hidden = false;
+  $('csvText').select();
+}
+
+async function removeSession(id) {
+  if (!confirm(`${fileName(id)} を削除します。元に戻せません。`)) return;
+  const tx = db.transaction(['rows', 'sessions'], 'readwrite');
+  const cursor = tx.objectStore('rows').index('session').openKeyCursor(IDBKeyRange.only(id));
+  cursor.onsuccess = () => {
+    const c = cursor.result;
+    if (c) { tx.objectStore('rows').delete(c.primaryKey); c.continue(); }
+  };
+  tx.objectStore('sessions').delete(id);
+  tx.oncomplete = () => { $('csvText').hidden = true; listSessions(); };
+}
+
+async function listSessions() {
+  const all = await request(store('sessions', 'readonly').getAll());
+  const items = all.filter(s => !current || s.id !== current.id).reverse().map(s => {
+    const li = document.createElement('li');
+    const title = document.createElement('div');
+    title.textContent = `${fileName(s.id)}　${s.place}　${s.rows} 件${s.saved ? '' : '（未保存）'}`;
+    const row = document.createElement('div');
+    row.className = 'row';
+    if (s.saved) {
+      row.append(button('CSV を書き出す', () => exportCsv(s.id)), button('内容を表示', () => showCsv(s.id)));
+    } else {
+      row.append(button('保存する', async () => {
+        s.saved = true;
+        await request(store('sessions', 'readwrite').put(s));
+        listSessions();
+      }));
+    }
+    row.append(button(s.saved ? '削除' : '保存しない', () => removeSession(s.id)));
+    li.append(title, row);
+    return li;
+  });
+  $('sessions').replaceChildren(...items);
+}
+
+// ---- 位置 ----
+let watchId = null;
+
+function toggleGps() {
+  if (watchId !== null) {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null; position = null;
+    $('gps').textContent = '位置の取得を開始';
+    $('gpsInfo').textContent = '未取得';
+    return;
+  }
+  if (!navigator.geolocation) return log('位置情報が使えません');
+  $('gps').textContent = '位置の取得を停止';
+  $('gpsInfo').textContent = '取得中…';
+  watchId = navigator.geolocation.watchPosition(p => {
+    position = p.coords;
+    $('gpsInfo').textContent = `緯度 ${position.latitude.toFixed(6)}　経度 ${position.longitude.toFixed(6)}　` +
+      `誤差 約 ${Math.round(position.accuracy)} m`;
+  }, e => {
+    log(`位置を取得できません（${e.code}）: ${e.message}`);
+    if (e.code === 1) { toggleGps(); $('gpsInfo').textContent = '許可されていません'; }
+  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+}
+
+// ---- カメラ ----
+let stream = null;
+
+function stopCamera() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').srcObject = null;
+  $('video').hidden = true;
+  $('camStop').disabled = true;
+}
+
+async function startCamera(facing) {
+  stopCamera();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+    $('video').srcObject = stream;
+    $('video').hidden = false;
+    await $('video').play();
+    $('camStop').disabled = false;
+  } catch (e) {
+    stopCamera();
+    log(`カメラを使えません: ${e.name || ''} ${e.message || e}`);
+  }
+}
+
+// ---- 開始 ----
+$('connect').onclick = connect;
+$('disconnect').onclick = () => device?.gatt.disconnect();
+$('demo').onclick = toggleDemo;
+$('recStart').onclick = startRecording;
+$('recStop').onclick = stopRecording;
+$('gps').onclick = toggleGps;
+$('camBack').onclick = () => startCamera('environment');
+$('camFront').onclick = () => startCamera('user');
+$('camStop').onclick = stopCamera;
+
+$('recStart').disabled = true;
+openDb().then(async () => { $('recStart').disabled = false; await listSessions(); })
+  .catch(e => log(`保存場所を開けません: ${e.message}`));
+</script>
+</body>
+</html>
