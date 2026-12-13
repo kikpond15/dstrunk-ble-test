@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSトランク BLEテスト</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; }
+  button { font-size: 18px; padding: 12px 18px; margin: 4px 4px 4px 0; border-radius: 10px; border: 1px solid #888; background: #f2f2f2; color: #111; }
+  button:disabled { opacity: .4; }
+  .box { border: 1px solid #ccc; border-radius: 10px; padding: 12px; margin: 12px 0; }
+  .ok { color: #0a7a2f; } .ng { color: #c0271a; }
+  #latest { font-size: 18px; white-space: pre-line; }
+  #log { height: 260px; overflow: auto; background: #111; color: #ddd; font: 12px ui-monospace, monospace; padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>DSトランク BLEテスト</h1>
+
+<div class="box" id="env"></div>
+
+<div class="box">
+  <div>状態：<strong id="state">未接続</strong></div>
+  <button id="connect">接続</button>
+  <button id="connectAll">接続（全機器から選ぶ）</button>
+  <button id="disconnect" disabled>切断</button>
+</div>
+
+<div class="box">
+  <button class="cmd" data-cmd="ping" disabled>通信確認</button>
+  <button class="cmd" data-cmd="time" disabled>時刻を送る</button>
+  <button class="cmd" data-cmd="start" disabled>記録開始</button>
+  <button class="cmd" data-cmd="stop" disabled>記録停止</button>
+</div>
+
+<div class="box">
+  <div>受信件数：<strong id="count">0</strong>　欠番：<strong id="lost">0</strong></div>
+  <div id="latest">データはまだありません</div>
+</div>
+
+<div id="log"></div>
+
+<script>
+// Nordic UART Service
+const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX      = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // iPad → M5
+const TX      = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // M5 → iPad
+
+const $ = id => document.getElementById(id);
+let device = null, rxChar = null, buffer = '', decoder = new TextDecoder();
+let count = 0, lost = 0, lastSeq = null;
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString('ja-JP');
+  $('log').textContent += `${t}  ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function setConnected(on) {
+  $('state').textContent = on ? `接続中（${device.name || '名前なし'}）` : '未接続';
+  $('state').className = on ? 'ok' : '';
+  $('disconnect').disabled = !on;
+  $('connect').disabled = $('connectAll').disabled = on;
+  document.querySelectorAll('.cmd').forEach(b => b.disabled = !on);
+}
+
+function checkEnv() {
+  const items = [
+    ['HTTPS（安全な接続）', window.isSecureContext],
+    ['Web Bluetooth', !!navigator.bluetooth],
+  ];
+  $('env').innerHTML = items.map(([name, ok]) =>
+    `<div class="${ok ? 'ok' : 'ng'}">${ok ? '✓' : '✗'} ${name}</div>`).join('');
+  if (!navigator.bluetooth) {
+    $('env').innerHTML += '<div class="ng">このブラウザでは使えません。iPad では Blufy で開いてください。</div>';
+    $('connect').disabled = $('connectAll').disabled = true;
+  }
+}
+
+async function connect(all) {
+  try {
+    const options = all
+      ? { acceptAllDevices: true, optionalServices: [SERVICE] }
+      : { filters: [{ namePrefix: 'DSTrunk' }], optionalServices: [SERVICE] };
+    log('機器を選択してください');
+    device = await navigator.bluetooth.requestDevice(options);
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    log(`接続中: ${device.name}`);
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    rxChar = await service.getCharacteristic(RX);
+    const tx = await service.getCharacteristic(TX);
+    buffer = ''; decoder = new TextDecoder(); lastSeq = null;
+    tx.addEventListener('characteristicvaluechanged', onNotify);
+    await tx.startNotifications();
+    setConnected(true);
+    log('接続しました');
+  } catch (e) {
+    log(`接続できません: ${e.message || e}`);
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  }
+}
+
+function onDisconnected() {
+  rxChar = null;
+  setConnected(false);
+  log('切断されました');
+}
+
+// 通知は分割して届くので、改行までためてから読む
+function onNotify(event) {
+  buffer += decoder.decode(event.target.value, { stream: true });
+  let i;
+  while ((i = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, i);
+    buffer = buffer.slice(i + 1);
+    if (line) onLine(line);
+  }
+}
+
+function onLine(line) {
+  log(`← ${line}`);
+  let msg;
+  try { msg = JSON.parse(line); } catch { log('JSON として読めません'); return; }
+  if (msg.type !== 'data') return;
+  if (lastSeq !== null && msg.seq > lastSeq + 1) lost += msg.seq - lastSeq - 1;
+  lastSeq = msg.seq;
+  $('count').textContent = ++count;
+  $('lost').textContent = lost;
+  $('latest').textContent =
+    `番号 ${msg.seq}\n加速度 x=${msg.ax}  y=${msg.ay}  z=${msg.az}\n電池 ${msg.batt} %`;
+}
+
+async function send(cmd) {
+  if (!rxChar) return;
+  if (cmd === 'time') cmd = `time ${Date.now()}`;
+  if (cmd === 'start') { count = lost = 0; lastSeq = null; $('count').textContent = 0; $('lost').textContent = 0; }
+  try {
+    const bytes = new TextEncoder().encode(cmd + '\n');
+    if (rxChar.writeValueWithResponse) await rxChar.writeValueWithResponse(bytes);
+    else await rxChar.writeValue(bytes);
+    log(`→ ${cmd}`);
+  } catch (e) {
+    log(`送信できません: ${e.message || e}`);
+  }
+}
+
+$('connect').onclick = () => connect(false);
+$('connectAll').onclick = () => connect(true);
+$('disconnect').onclick = () => device && device.gatt.disconnect();
+document.querySelectorAll('.cmd').forEach(b => b.onclick = () => send(b.dataset.cmd));
+checkEnv();
+</script>
+</body>
+</html>
