@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSトランク BLEテスト</title>
+<title>DSトランク 機能テスト</title>
 <style>
   body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; }
   h1 { font-size: 22px; }
@@ -12,11 +12,13 @@
   .box { border: 1px solid #ccc; border-radius: 10px; padding: 12px; margin: 12px 0; }
   .ok { color: #0a7a2f; } .ng { color: #c0271a; }
   #latest { font-size: 18px; white-space: pre-line; }
+  video, #shot { width: 100%; background: #000; border-radius: 8px; margin-top: 8px; }
+  #gps, #camInfo { white-space: pre-line; margin-top: 8px; }
   #log { height: 260px; overflow: auto; background: #111; color: #ddd; font: 12px ui-monospace, monospace; padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
 </style>
 </head>
 <body>
-<h1>DSトランク BLEテスト</h1>
+<h1>DSトランク 機能テスト</h1>
 
 <div class="box" id="env"></div>
 
@@ -37,6 +39,25 @@
 <div class="box">
   <div>受信件数：<strong id="count">0</strong>　欠番：<strong id="lost">0</strong></div>
   <div id="latest">データはまだありません</div>
+</div>
+
+<div class="box">
+  <strong>時刻と位置（GPS）</strong>
+  <div id="clock"></div>
+  <button id="gpsStart">位置の取得を開始</button>
+  <button id="gpsStop" disabled>停止</button>
+  <div id="gps">未取得</div>
+</div>
+
+<div class="box">
+  <strong>カメラ</strong><br>
+  <button id="camBack">背面カメラ</button>
+  <button id="camFront">前面カメラ</button>
+  <button id="camShot" disabled>静止画を取る</button>
+  <button id="camStop" disabled>停止</button>
+  <div id="camInfo">停止中</div>
+  <video id="video" autoplay playsinline muted hidden></video>
+  <canvas id="shot" hidden></canvas>
 </div>
 
 <div id="log"></div>
@@ -69,6 +90,8 @@ function checkEnv() {
   const items = [
     ['HTTPS（安全な接続）', window.isSecureContext],
     ['Web Bluetooth', !!navigator.bluetooth],
+    ['位置情報', !!navigator.geolocation],
+    ['カメラ', !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)],
   ];
   $('env').innerHTML = items.map(([name, ok]) =>
     `<div class="${ok ? 'ok' : 'ng'}">${ok ? '✓' : '✗'} ${name}</div>`).join('');
@@ -150,6 +173,107 @@ $('connect').onclick = () => connect(false);
 $('connectAll').onclick = () => connect(true);
 $('disconnect').onclick = () => device && device.gatt.disconnect();
 document.querySelectorAll('.cmd').forEach(b => b.onclick = () => send(b.dataset.cmd));
+// ---- 時刻と位置。取得した値は画面に出すだけで、どこにも送らない ----
+let watchId = null, fixes = 0;
+
+setInterval(() => { $('clock').textContent = `iPad の時刻：${new Date().toLocaleString('ja-JP')}`; }, 500);
+
+function setGps(on) {
+  $('gpsStart').disabled = on;
+  $('gpsStop').disabled = !on;
+}
+
+function onPosition(pos) {
+  const c = pos.coords;
+  $('gps').textContent =
+    `緯度 ${c.latitude.toFixed(6)}\n経度 ${c.longitude.toFixed(6)}\n誤差 約 ${Math.round(c.accuracy)} m\n` +
+    `高度 ${c.altitude === null ? '取得なし' : Math.round(c.altitude) + ' m'}\n` +
+    `取得時刻 ${new Date(pos.timestamp).toLocaleTimeString('ja-JP')}（${++fixes} 回目）`;
+  if (fixes === 1) log('位置を取得しました');
+}
+
+function stopGps() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  setGps(false);
+}
+
+$('gpsStart').onclick = () => {
+  if (!navigator.geolocation) return log('位置情報が使えません');
+  fixes = 0;
+  $('gps').textContent = '取得中…';
+  setGps(true);
+  watchId = navigator.geolocation.watchPosition(onPosition, e => {
+    log(`位置を取得できません（${e.code}）: ${e.message}`);
+    if (e.code === 1) { stopGps(); $('gps').textContent = '許可されていません'; }
+  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+};
+$('gpsStop').onclick = () => { stopGps(); log('位置の取得を停止しました'); };
+
+// ---- カメラ。映像と静止画は画面に出すだけで、保存も送信もしない ----
+let stream = null, frames = 0, frameTimer = null;
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  clearInterval(frameTimer);
+  $('video').srcObject = null;
+  $('video').hidden = $('shot').hidden = true;
+  $('camShot').disabled = $('camStop').disabled = true;
+  $('camInfo').textContent = '停止中';
+}
+
+function countFrames() {
+  const v = $('video');
+  if (!v.requestVideoFrameCallback) return;
+  const tick = () => { frames++; if (stream) v.requestVideoFrameCallback(tick); };
+  v.requestVideoFrameCallback(tick);
+}
+
+async function startCamera(facing) {
+  stopCamera();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(
+      { video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    const v = $('video');
+    v.srcObject = stream;
+    v.hidden = false;
+    await v.play();
+    $('camShot').disabled = $('camStop').disabled = false;
+    frames = 0;
+    countFrames();
+    let last = 0;
+    frameTimer = setInterval(() => {
+      $('camInfo').textContent = `映像 ${v.videoWidth}×${v.videoHeight}` +
+        (v.requestVideoFrameCallback ? `　毎秒 約 ${frames - last} コマ` : '');
+      last = frames;
+    }, 1000);
+    log('カメラを開始しました');
+  } catch (e) {
+    stopCamera();
+    log(`カメラを使えません: ${e.name || ''} ${e.message || e}`);
+  }
+}
+
+// 人の検出には映像の画素を読む必要があるので、読み取れることを確かめる
+function takeShot() {
+  const v = $('video'), c = $('shot');
+  c.width = v.videoWidth;
+  c.height = v.videoHeight;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(v, 0, 0);
+  const d = ctx.getImageData(0, 0, c.width, c.height).data;
+  let sum = 0;
+  for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+  c.hidden = false;
+  log(`静止画を読み取りました（平均の明るさ ${Math.round(sum / (d.length / 4) / 3)} / 255）`);
+}
+
+$('camBack').onclick = () => startCamera('environment');
+$('camFront').onclick = () => startCamera('user');
+$('camShot').onclick = takeShot;
+$('camStop').onclick = () => { stopCamera(); log('カメラを停止しました'); };
+
 checkEnv();
 </script>
 </body>
