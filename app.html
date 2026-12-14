@@ -24,7 +24,10 @@
   .schedule { margin: 8px 0; }
   #device { min-height: 4.5em; line-height: 1.5; }
   .rec { color: #c0271a; font-weight: bold; }
-  video { width: 100%; max-height: 360px; background: #000; border-radius: 8px; margin-top: 8px; }
+  .view { position: relative; max-width: 560px; margin-top: 8px; }
+  video { display: block; width: 100%; background: #000; border-radius: 8px; }
+  #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #camCount { font-size: 20px; font-variant-numeric: tabular-nums; margin: 8px 0 0; }
   #sessions li { margin-bottom: 8px; }
   #log { height: 160px; overflow: auto; background: #111; color: #ddd; font: 12px ui-monospace, monospace; padding: 8px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
   textarea { width: 100%; height: 160px; }
@@ -96,8 +99,18 @@ iPad 側の記録を続けるには、この画面を開いたままにしてく
     <button id="camFront">前面</button>
     <button id="camStop" disabled>停止</button>
   </div>
-  <video id="video" autoplay playsinline muted hidden></video>
-  <div class="note">映像は画面に出すだけで、保存も送信もしません。</div>
+  <div class="row schedule">
+    <label>数える線 <select id="lineDir"><option value="vertical">縦</option><option value="horizontal">横</option></select></label>
+    <label>位置 <input id="linePos" type="range" min="10" max="90" value="50"></label>
+    <button id="countReset">数を0にする</button>
+  </div>
+  <div id="camCount"></div>
+  <div class="note" id="camInfo">カメラを開始すると、線を横切った人を数えます。</div>
+  <div class="view" id="view" hidden>
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div class="note">映像はこの iPad の中だけで処理し、保存も送信もしません。記録中は人数（画面内の最大と、横切った数）を記録します。</div>
 </div>
 
 <div class="box">
@@ -310,6 +323,7 @@ async function startRecording() {
   current = { id: now, place: $('place').value.trim(), interval: Number($('interval').value),
     rows: 0, saved: false, node: nodeId === 'demo' ? '' : nodeId, startAt, stopAt };
   bucket = null; held = {};
+  takeCounts();
   await request(store('sessions', 'readwrite').put(current));
   setRecording(true);
   keepAwake();
@@ -375,7 +389,10 @@ async function syncRecording(rec, sd) {
 
 // 区間ごとに 1 回書く。値は区間の最初のもの、動きだけは区間内に 1 度でもあれば 1
 function record(msg) {
-  if (!current || waiting(current) || (current.stopAt && Date.now() >= current.stopAt)) return;
+  if (!current || waiting(current) || (current.stopAt && Date.now() >= current.stopAt)) {
+    takeCounts(); // 記録していない間の通過は数に入れない
+    return;
+  }
   const now = new Date();
   const b = Math.floor(now.getTime() / 1000 / current.interval);
   if (b !== bucket) { flush(); bucket = b; }
@@ -384,6 +401,14 @@ function record(msg) {
     if (v === null) continue;
     if (!held[s.key]) held[s.key] = { time: iso(now), node: nodeId, value: v, unit: s.unit };
     else if (s.key === 'pir.motion') held[s.key].value = Math.max(held[s.key].value, v);
+  }
+  // 通過した数は区間の合計、画面内の人数は区間の最大
+  const counts = takeCounts();
+  if (counts) {
+    for (const [key, value] of Object.entries(counts)) {
+      if (!held[key]) held[key] = { time: iso(now), node: CAMERA_NODE, value, unit: '人' };
+      else held[key].value = key === 'cam.people' ? Math.max(held[key].value, value) : held[key].value + value;
+    }
   }
   if (position && !held['gps.lat']) {
     const add = (key, value, unit) => { held[key] = { time: iso(now), node: nodeId, value, unit }; };
@@ -421,6 +446,7 @@ function setRecording(on) {
 // 記録を終える。予約の停止時刻で終えるときは、そのまま保存する
 async function endRecording(save) {
   const session = current;
+  record({}); // 前回から後の通過数を入れる
   await flush();
   session.stopped = true;
   if (save) session.saved = true;
@@ -457,7 +483,10 @@ async function finishScheduled() {
 setInterval(() => {
   if (!current) return;
   if (current.stopAt && Date.now() >= current.stopAt) finishScheduled();
-  else updateRecState();
+  else {
+    record({}); // M5 と切断中でも、人数と位置は記録する
+    updateRecState();
+  }
 }, 1000);
 
 // ページを閉じている間に停止時刻を過ぎた回は、保存して M5 の分を取り込む
@@ -651,29 +680,209 @@ function toggleGps() {
   }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
 }
 
-// ---- カメラ ----
-let stream = null;
+// ---- カメラと人数カウント ----
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
+const CAMERA_NODE = 'cam01';
+const DETECT_INTERVAL_MS = 100; // 毎秒 10 回まで（発熱と電池を抑える）
+let stream = null, camRun = 0, detectorPromise = null;
+
+function loadDetector() {
+  detectorPromise ||= (async () => {
+    const { FilesetResolver, ObjectDetector } = await import(`${CDN}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    const create = delegate => ObjectDetector.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate },
+      runningMode: 'VIDEO', scoreThreshold: 0.4, categoryAllowlist: ['person'],
+    });
+    return create('GPU').catch(() => create('CPU'));
+  })();
+  detectorPromise.catch(() => { detectorPromise = null; });
+  return detectorPromise;
+}
+
+// 枠は画面の幅・高さを 1 とした [左, 上, 右, 下]（以前の Pi 構成の counting.py と同じ考え方）
+const center = b => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
+function iou(a, b) {
+  const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (w <= 0 || h <= 0) return 0;
+  return w * h / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h);
+}
+
+// 枠の重なりと中心の近さで、前の画像の人と対応づける
+let tracks = [], nextTrack = 1;
+function updateTracks(boxes, now) { // now は秒
+  tracks = tracks.filter(t => now - t.seen <= 1);
+  const pairs = [];
+  tracks.forEach((t, ti) => {
+    const dt = now - t.seen;
+    const expected = t.box.map((v, i) => v + t.velocity[i % 2] * dt);
+    boxes.forEach((box, bi) => {
+      const [ax, ay] = center(expected), [bx, by] = center(box);
+      const distance = Math.hypot(ax - bx, ay - by), overlap = iou(expected, box);
+      if (overlap > 0.1 || distance < 0.2) pairs.push([distance - overlap, ti, bi]);
+    });
+  });
+  const used = new Set(), matched = new Array(boxes.length);
+  for (const [, ti, bi] of pairs.sort((a, b) => a[0] - b[0])) {
+    if (used.has(ti) || matched[bi]) continue;
+    used.add(ti);
+    const t = tracks[ti], dt = now - t.seen;
+    if (dt > 0) {
+      const [ox, oy] = center(t.box), [nx, ny] = center(boxes[bi]);
+      t.velocity = [(nx - ox) / dt, (ny - oy) / dt];
+    }
+    t.box = boxes[bi]; t.seen = now;
+    matched[bi] = t;
+  }
+  boxes.forEach((box, bi) => {
+    if (matched[bi]) return;
+    matched[bi] = { id: nextTrack++, box, seen: now, velocity: [0, 0], side: 0 };
+    tracks.push(matched[bi]);
+  });
+  return matched;
+}
+
+// 線を横切った向き。縦の線は 左→右 が a_to_b、横の線は 上→下 が a_to_b。線の近くの揺れは無視する
+function crossing(track) {
+  const distance = center(track.box)[$('lineDir').value === 'vertical' ? 0 : 1] - $('linePos').value / 100;
+  if (Math.abs(distance) < 0.03) return null;
+  const side = distance > 0 ? 1 : -1;
+  const result = track.side && side !== track.side ? (side > 0 ? 'a_to_b' : 'b_to_a') : null;
+  track.side = side;
+  return result;
+}
+
+const total = { a_to_b: 0, b_to_a: 0 };           // 画面に出す累計
+let pending = { a_to_b: 0, b_to_a: 0, people: 0 }; // まだ記録に入れていない分
+let peopleNow = 0, counting = false;
+
+// 前回から後の値を取り出す。数えていないときは null
+function takeCounts() {
+  const taken = pending;
+  pending = { a_to_b: 0, b_to_a: 0, people: peopleNow };
+  return counting
+    ? { 'cam.a_to_b': taken.a_to_b, 'cam.b_to_a': taken.b_to_a, 'cam.people': taken.people }
+    : null;
+}
+
+const lineNames = () => $('lineDir').value === 'vertical' ? ['左→右', '右→左'] : ['上→下', '下→上'];
+
+function showCounts() {
+  const [a, b] = lineNames();
+  $('camCount').textContent = `${a} ${total.a_to_b} 人　${b} ${total.b_to_a} 人　画面内 ${peopleNow} 人`;
+}
+
+function drawCamera(people) {
+  const video = $('video'), canvas = $('overlay');
+  if (canvas.width !== video.videoWidth) { canvas.width = video.videoWidth; canvas.height = video.videoHeight; }
+  const g = canvas.getContext('2d'), w = canvas.width, h = canvas.height;
+  const at = $('linePos').value / 100;
+  g.clearRect(0, 0, w, h);
+  g.lineWidth = 3; g.font = '18px sans-serif';
+  g.strokeStyle = '#ff0';
+  g.beginPath();
+  if ($('lineDir').value === 'vertical') { g.moveTo(at * w, 0); g.lineTo(at * w, h); }
+  else { g.moveTo(0, at * h); g.lineTo(w, at * h); }
+  g.stroke();
+  g.strokeStyle = g.fillStyle = '#2f6';
+  for (const t of people) {
+    const [x1, y1, x2, y2] = t.box;
+    g.strokeRect(x1 * w, y1 * h, (x2 - x1) * w, (y2 - y1) * h);
+    g.fillText(String(t.id), x1 * w + 4, y1 * h + 20);
+  }
+}
+
+// 1 回分の検出結果を数に反映する
+function countPeople(boxes, now) {
+  const people = updateTracks(boxes, now);
+  for (const t of people) {
+    const crossed = crossing(t);
+    if (crossed) { total[crossed]++; pending[crossed]++; }
+  }
+  peopleNow = people.length;
+  pending.people = Math.max(pending.people, peopleNow);
+  showCounts();
+  return people;
+}
+
+async function detectLoop(mine) {
+  $('camInfo').textContent = '人の検出を準備しています…（初回は少し時間がかかります）';
+  let detector;
+  try {
+    detector = await loadDetector();
+  } catch (e) {
+    if (mine === camRun) $('camInfo').textContent = '人の検出を読み込めません。インターネット接続を確認してください。';
+    return log(`人の検出を読み込めません: ${e.message || e}`);
+  }
+  if (mine !== camRun) return;
+  $('camInfo').textContent = '人を数えています';
+  takeCounts();
+  counting = true;
+  let last = 0;
+  const video = $('video');
+  const step = () => {
+    if (mine !== camRun) return;
+    const now = performance.now();
+    if (now - last >= DETECT_INTERVAL_MS && video.videoWidth) {
+      last = now;
+      try {
+        const boxes = detector.detectForVideo(video, now).detections.map(({ boundingBox: b }) => [
+          b.originX / video.videoWidth, b.originY / video.videoHeight,
+          (b.originX + b.width) / video.videoWidth, (b.originY + b.height) / video.videoHeight,
+        ]);
+        drawCamera(countPeople(boxes, now / 1000));
+      } catch (e) {
+        counting = false;
+        $('camInfo').textContent = '人の検出が止まりました';
+        return log(`人の検出が止まりました: ${e.message || e}`);
+      }
+    }
+    requestAnimationFrame(step);
+  };
+  step();
+}
 
 function stopCamera() {
+  camRun++;
+  counting = false;
+  peopleNow = 0;
+  tracks = [];
   stream?.getTracks().forEach(t => t.stop());
   stream = null;
   $('video').srcObject = null;
-  $('video').hidden = true;
+  $('view').hidden = true;
   $('camStop').disabled = true;
+  $('camInfo').textContent = 'カメラを開始すると、線を横切った人を数えます。';
+  showCounts();
 }
 
 async function startCamera(facing) {
   stopCamera();
+  const mine = camRun;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+    const opened = await navigator.mediaDevices.getUserMedia(
+      { video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    if (mine !== camRun) return opened.getTracks().forEach(t => t.stop());
+    stream = opened;
     $('video').srcObject = stream;
-    $('video').hidden = false;
+    $('view').hidden = false;
     await $('video').play();
     $('camStop').disabled = false;
+    detectLoop(mine);
   } catch (e) {
+    if (mine !== camRun) return;
     stopCamera();
     log(`カメラを使えません: ${e.name || ''} ${e.message || e}`);
   }
+}
+
+// 線の設定は次に開いたときも使う。線を動かしたら、前の線に対する位置は捨てる
+function changeLine() {
+  localStorage.setItem('dstrunk-line', JSON.stringify([$('lineDir').value, $('linePos').value]));
+  tracks.forEach(t => { t.side = 0; });
+  showCounts();
 }
 
 // ---- 開始 ----
@@ -687,6 +896,11 @@ $('gps').onclick = toggleGps;
 $('camBack').onclick = () => startCamera('environment');
 $('camFront').onclick = () => startCamera('user');
 $('camStop').onclick = stopCamera;
+$('lineDir').onchange = $('linePos').oninput = changeLine;
+$('countReset').onclick = () => { total.a_to_b = total.b_to_a = 0; showCounts(); };
+const savedLine = JSON.parse(localStorage.getItem('dstrunk-line') || 'null');
+if (savedLine) [$('lineDir').value, $('linePos').value] = savedLine;
+showCounts();
 
 $('recStart').disabled = true;
 openDb().then(async () => { await closeExpired(); $('recStart').disabled = false; await listSessions(); })
