@@ -59,12 +59,14 @@
         <option value="300">5分</option><option value="600">10分</option><option value="1800">30分</option>
       </select>
     </label>
-    <label>場所 <input id="place" placeholder="例：教室" size="12"></label>
+    <label>場所 <input id="place" placeholder="例：教室" size="12" maxlength="20"></label>
     <button id="recStart">記録開始</button>
     <button id="recStop" disabled>記録停止</button>
   </div>
   <div id="recState">停止中</div>
-  <div class="note">記録中は、この画面を開いたままにしてください。</div>
+  <div class="note" id="m5Rec"></div>
+  <div class="note">M5 に接続して記録すると、M5 の microSD にも保存されます。切断しても M5 の記録は続きます。
+iPad 側の記録を続けるには、この画面を開いたままにしてください。</div>
 </div>
 
 <div class="box">
@@ -185,6 +187,7 @@ async function connect() {
     setConnected(true);
     log('接続しました');
     await send(`time ${Date.now()}`);
+    await send('status'); // M5 が記録中かどうかをすぐに確かめる
   } catch (e) {
     log(`接続できません: ${e.message || e}`);
     if (device && device.gatt.connected) device.gatt.disconnect();
@@ -195,6 +198,7 @@ function onDisconnected() {
   rxChar = null;
   setConnected(false);
   $('device').textContent = '';
+  $('m5Rec').textContent = current ? 'M5 と切断中です。M5 本体の記録は続きます。' : '';
   log('切断されました');
 }
 
@@ -231,6 +235,7 @@ function onMessage(msg) {
       `ファーム ${msg.fw}　電池 ${msg.bat ?? '--'}%　microSD ${msg.sd ? 'あり' : 'なし'}\n` +
       `センサ：${(msg.units || []).join('、') || 'なし'}` +
       (msg.errors ? `\n通信エラー：${JSON.stringify(msg.errors)}` : '');
+    if (msg.rec) syncRecording(msg.rec, msg.sd);
   } else if (msg.type === 'ack' && msg.cmd === 'time') {
     log(msg.ok ? 'M5 の時計を合わせました' : 'M5 の時計を合わせられません');
   }
@@ -285,6 +290,44 @@ async function startRecording() {
   setRecording(true);
   keepAwake();
   log('記録を開始しました');
+  await sendStart(current);
+}
+
+const sendStart = s => send(`rec_start ${s.interval} ${s.id} ${s.place}`);
+
+// M5 の状態（約 10 秒ごとに届く）と iPad の状態を合わせる
+let syncing = false;
+async function syncRecording(rec, sd) {
+  if (syncing || !db) return;
+  syncing = true;
+  try {
+    if (current) {
+      // 切断中に始めた場合や、M5 が別の回を記録している場合は、いまの回を指示し直す
+      if (!rec.on || rec.id !== current.id) await sendStart(current);
+    } else if (rec.on) {
+      const saved = await request(store('sessions', 'readonly').get(rec.id));
+      if (saved?.stopped) {
+        await send('rec_stop'); // 切断中に iPad で停止した回
+      } else {
+        // ページを開き直した場合は、同じ回の記録を続ける
+        current = saved || { id: rec.id, place: rec.place, interval: rec.interval, rows: 0, saved: false };
+        bucket = null; held = {};
+        await request(store('sessions', 'readwrite').put(current));
+        $('interval').value = current.interval;
+        $('place').value = current.place;
+        setRecording(true);
+        $('recState').textContent = `記録中（${current.rows} 件）`;
+        keepAwake();
+        log('M5 が記録中のため、記録を引き継ぎました');
+        await listSessions();
+      }
+    }
+    $('m5Rec').textContent = !rec.on ? ''
+      : sd ? `M5 本体にも記録中（${rec.rows} 件）`
+        : 'M5 に microSD が無いため、M5 本体には保存されません';
+  } finally {
+    syncing = false;
+  }
 }
 
 // 区間ごとに 1 回書く。値は区間の最初のもの、動きだけは区間内に 1 度でもあれば 1
@@ -334,7 +377,12 @@ function setRecording(on) {
 
 async function stopRecording() {
   await flush();
+  current.stopped = true;
+  await request(store('sessions', 'readwrite').put(current));
   current = null;
+  $('m5Rec').textContent = '';
+  if (rxChar) await send('rec_stop');
+  else if (nodeId && nodeId !== 'demo') log('M5 と切断中です。接続し直すと M5 の記録も停止します。');
   releaseAwake();
   setRecording(false);
   log('記録を停止しました。保存するか削除するかを選んでください。');
