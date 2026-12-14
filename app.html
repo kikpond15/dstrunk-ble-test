@@ -21,6 +21,7 @@
   .card strong { display: block; font-size: 30px; font-variant-numeric: tabular-nums; }
   .note { font-size: 14px; color: #666; white-space: pre-line; }
   .ng { color: #c0271a; }
+  #device { min-height: 4.5em; line-height: 1.5; }
   .rec { color: #c0271a; font-weight: bold; }
   video { width: 100%; max-height: 360px; background: #000; border-radius: 8px; margin-top: 8px; }
   #sessions li { margin-bottom: 8px; }
@@ -141,21 +142,25 @@ function valueOf(msg, key) {
   return typeof v === 'number' ? v : null;
 }
 
-// 値が届いた項目だけを表示する
+// 値が取れた項目だけを前から順に表示する。残りは見えない枠で埋めて、
+// 外枠の高さを常に全項目ぶんに保つ（画面の幅で列数が変わっても同じ）
 function showValues(msg) {
-  $('cards').replaceChildren(...SENSORS.filter(s => valueOf(msg, s.key) !== null).map(s => {
+  const found = SENSORS.filter(s => valueOf(msg, s.key) !== null);
+  const missing = SENSORS.filter(s => valueOf(msg, s.key) === null);
+  $('cards').replaceChildren(...[...found, ...missing].map(s => {
     const card = document.createElement('div');
     card.className = 'card';
     const label = document.createElement('span');
     label.textContent = s.label + (s.unit ? `（${s.unit}）` : '');
     const value = document.createElement('strong');
     const v = valueOf(msg, s.key);
-    value.textContent = s.key === 'pir.motion' ? (v ? 'あり' : 'なし') : v.toFixed(s.digits);
+    if (v === null) card.style.visibility = 'hidden';
+    value.textContent = v === null ? '0' : s.key === 'pir.motion' ? (v ? 'あり' : 'なし') : v.toFixed(s.digits);
     card.append(label, value);
     return card;
   }));
-  $('received').textContent = `最終受信 ${new Date().toLocaleTimeString('ja-JP')}`;
 }
+showValues({});
 
 // ---- M5 との BLE 通信（Nordic UART Service） ----
 const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
@@ -196,9 +201,11 @@ async function connect() {
 
 function onDisconnected() {
   rxChar = null;
+  fetching = null;
+  if (current) markGap(current);
   setConnected(false);
   $('device').textContent = '';
-  $('m5Rec').textContent = current ? 'M5 と切断中です。M5 本体の記録は続きます。' : '';
+  $('m5Rec').textContent = current ? 'M5 と切断中です。M5 の記録は続き、接続し直すと取り込みます。' : '';
   log('切断されました');
 }
 
@@ -228,6 +235,7 @@ function onNotify(event) {
 function onMessage(msg) {
   if (msg.type === 'data') {
     showValues(msg);
+    $('received').textContent = `最終受信 ${new Date().toLocaleTimeString('ja-JP')}`;
     record(msg);
   } else if (msg.type === 'status') {
     if (msg.node) nodeId = msg.node;
@@ -235,7 +243,10 @@ function onMessage(msg) {
       `ファーム ${msg.fw}　電池 ${msg.bat ?? '--'}%　microSD ${msg.sd ? 'あり' : 'なし'}\n` +
       `センサ：${(msg.units || []).join('、') || 'なし'}` +
       (msg.errors ? `\n通信エラー：${JSON.stringify(msg.errors)}` : '');
-    if (msg.rec) syncRecording(msg.rec, msg.sd);
+    if (msg.rec) syncRecording(msg.rec, msg.sd).then(fetchNext);
+  } else if (msg.type === 'log' || msg.type === 'log_end') {
+    // 届いた順に処理する
+    logQueue = logQueue.then(() => handleLog(msg)).catch(e => log(`取り込めません: ${e.message}`));
   } else if (msg.type === 'ack' && msg.cmd === 'time') {
     log(msg.ok ? 'M5 の時計を合わせました' : 'M5 の時計を合わせられません');
   }
@@ -284,7 +295,7 @@ let position = null;
 
 async function startRecording() {
   current = { id: Date.now(), place: $('place').value.trim(), interval: Number($('interval').value),
-    rows: 0, saved: false };
+    rows: 0, saved: false, node: nodeId === 'demo' ? '' : nodeId };
   bucket = null; held = {};
   await request(store('sessions', 'readwrite').put(current));
   setRecording(true);
@@ -311,6 +322,8 @@ async function syncRecording(rec, sd) {
       } else {
         // ページを開き直した場合は、同じ回の記録を続ける
         current = saved || { id: rec.id, place: rec.place, interval: rec.interval, rows: 0, saved: false };
+        current.gap = true; // ページが無かった間の分を取り込む
+        current.node = nodeId;
         bucket = null; held = {};
         await request(store('sessions', 'readwrite').put(current));
         $('interval').value = current.interval;
@@ -378,6 +391,7 @@ function setRecording(on) {
 async function stopRecording() {
   await flush();
   current.stopped = true;
+  current.rows = (await linesOf(current.id)).length;
   await request(store('sessions', 'readwrite').put(current));
   current = null;
   $('m5Rec').textContent = '';
@@ -387,6 +401,84 @@ async function stopRecording() {
   setRecording(false);
   log('記録を停止しました。保存するか削除するかを選んでください。');
   await listSessions();
+}
+
+// ---- 切断していた間の分を M5 の microSD から取り込む ----
+let fetching = null; // 取り込み中の回 { id, at }
+let logQueue = Promise.resolve();
+
+const getSession = async id =>
+  current?.id === id ? current : request(store('sessions', 'readonly').get(id));
+const putSession = s => request(store('sessions', 'readwrite').put(s));
+
+function markGap(session) {
+  session.gap = true;
+  session.node = session.node || nodeId;
+  putSession(session);
+}
+
+// 欠けのある回を 1 つ選んで M5 に要求する。届かなければ、15 秒後の状態受信で要求し直す
+async function fetchNext() {
+  if (!rxChar || !db || (fetching && Date.now() - fetching.at < 15000)) return;
+  const all = await request(store('sessions', 'readonly').getAll());
+  const found = all.find(s => s.gap && s.node === nodeId);
+  if (!found) return;
+  const session = await getSession(found.id);
+  fetching = { id: session.id, at: Date.now() };
+  await send(`fetch ${session.id} ${session.offset || 0}`);
+}
+
+async function handleLog(msg) {
+  if (!fetching || msg.id !== fetching.id) return;
+  fetching.at = Date.now();
+  const session = await getSession(msg.id);
+  if (!session) { fetching = null; return; }
+  const inOrder = msg.from === (session.offset || 0); // 途中が抜けたら、そこから要求し直す
+  if (msg.type === 'log') {
+    if (!inOrder) return;
+    const rows = store('rows', 'readwrite');
+    for (const line of msg.lines) {
+      if (line && !line.includes('timestamp,')) rows.add({ session: session.id, line });
+    }
+    session.offset = msg.next;
+    await putSession(session);
+    return;
+  }
+  fetching = null;
+  if (msg.ok && inOrder) {
+    session.gap = false;
+    session.rows = (await linesOf(session.id)).length;
+    log('M5 に記録された分を取り込みました');
+  } else if (msg.reason === 'nofile') {
+    session.gap = false;
+    log('M5 の microSD に、この回の記録がありません');
+  } else {
+    return;
+  }
+  await putSession(session);
+  if (session === current) $('recState').textContent = `記録中（${session.rows} 件）`;
+  else await listSessions();
+  await fetchNext();
+}
+
+// iPad の行と M5 の行を合わせる。同じ区間・同じセンサは 1 行にする（動きは「あり」を残す）
+function mergeLines(lines, interval) {
+  const merged = new Map();
+  for (const line of lines) {
+    const cells = line.split(',');
+    const time = Date.parse(cells[0]) || 0;
+    const sensor = cells.at(-3), value = Number(cells.at(-2));
+    const key = time ? `${sensor}@${Math.floor(time / 1000 / interval)}` : line;
+    const old = merged.get(key);
+    if (!old || (sensor === 'pir.motion' && value > old.value)) merged.set(key, { time, value, line });
+  }
+  return [...merged.values()].sort((a, b) => a.time - b.time).map(m => m.line);
+}
+
+async function linesOf(id) {
+  const session = await getSession(id);
+  const rows = await request(store('rows', 'readonly').index('session').getAll(id));
+  return mergeLines(rows.map(r => r.line), session.interval);
 }
 
 // 画面が消えないようにする（対応していない場合は何もしない）
@@ -406,8 +498,8 @@ document.addEventListener('visibilitychange', () => {
 const fileName = id => `${iso(new Date(id)).slice(0, 19).replace(/[-:]/g, '').replace('T', '_')}.csv`;
 
 async function csvOf(id) {
-  const rows = await request(store('rows', 'readonly').index('session').getAll(id));
-  return '﻿timestamp,node_id,location,sensor,value,unit\n' + rows.map(r => r.line + '\n').join('');
+  const lines = await linesOf(id);
+  return '﻿timestamp,node_id,location,sensor,value,unit\n' + lines.map(line => line + '\n').join('');
 }
 
 // iPad は共有シート、それ以外はダウンロード
@@ -449,7 +541,8 @@ async function listSessions() {
   const items = all.filter(s => !current || s.id !== current.id).reverse().map(s => {
     const li = document.createElement('li');
     const title = document.createElement('div');
-    title.textContent = `${fileName(s.id)}　${s.place}　${s.rows} 件${s.saved ? '' : '（未保存）'}`;
+    title.textContent = `${fileName(s.id)}　${s.place}　${s.rows} 件${s.saved ? '' : '（未保存）'}` +
+      (s.gap ? '（M5 の分を未取り込み）' : '');
     const row = document.createElement('div');
     row.className = 'row';
     if (s.saved) {
